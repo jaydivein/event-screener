@@ -1,35 +1,82 @@
 name: Refresh and deploy events
+
 on:
   workflow_dispatch:
   schedule:
     - cron: '17 * * * *'
+
 permissions:
+  actions: read
   contents: read
   pages: write
   id-token: write
+
 concurrency:
   group: event-pages
   cancel-in-progress: false
+
 jobs:
-  deploy:
+  build:
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install 'icalendar>=6,<8'
-      - run: python refresh.py
+
+      - name: Install dependencies
+        run: pip install 'icalendar>=6,<8'
+
+      - name: Retrieve Meetup events
+        run: python refresh.py
         env:
           MEETUP_GROUPS: ${{ secrets.MEETUP_GROUPS }}
-      - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
-        with:
-          path: site
-      - uses: actions/deploy-pages@v4
-        id: deployment
 
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload website artifact
+        uses: actions/upload-pages-artifact@v4
+        with:
+          name: github-pages
+          path: site
+          retention-days: 2
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Verify artifact availability
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in $(seq 1 12); do
+            count=$(gh api \
+              "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?name=github-pages" \
+              --jq '.artifacts | map(select(.expired == false)) | length')
+
+            if [ "$count" = "1" ]; then
+              echo "Website artifact is available."
+              exit 0
+            fi
+
+            echo "Checking artifact availability..."
+            sleep 10
+          done
+
+          echo "Artifact unavailable or duplicated."
+          exit 1
+
+      - name: Deploy website
+        uses: actions/deploy-pages@v4
+        id: deployment
+        with:
+          artifact_name: github-pages
